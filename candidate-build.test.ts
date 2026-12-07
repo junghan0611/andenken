@@ -8,7 +8,7 @@
  *   taskset -c 0-7 tsx candidate-build.test.ts
  */
 
-import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
+import { deepStrictEqual, ok, rejects, strictEqual } from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -191,23 +191,16 @@ interface Harness {
   provider: MockProvider;
   created: () => number;
   logs: string[];
-  summaries: string[][];
 }
-function harness(over: Partial<BuildDeps> = {}, reply = "yes"): Harness {
+function harness(over: Partial<BuildDeps> = {}): Harness {
   const provider = new MockProvider();
   let created = 0;
   const logs: string[] = [];
-  const summaries: string[][] = [];
   const deps: BuildDeps = {
     repo: REPO,
     cpuList: () => [0, 1, 2, 3, 4, 5, 6, 7],
     availBytes: () => 100 * 1024 ** 3,
     syncLockHeld: () => true,
-    isTTY: true,
-    confirm: async (s) => {
-      summaries.push(s);
-      return reply;
-    },
     createProvider: async () => {
       created++;
       return provider;
@@ -217,7 +210,7 @@ function harness(over: Partial<BuildDeps> = {}, reply = "yes"): Harness {
     fetch: tagsFetch(),
     ...over,
   };
-  return { deps, provider, created: () => created, logs, summaries };
+  return { deps, provider, created: () => created, logs };
 }
 
 /** Virtual time: sleeps advance the clock instantly; jitter fixed at the midpoint. */
@@ -354,18 +347,35 @@ await check("corpus: discovery env, file set, file size", async () => {
     fs.writeFileSync(pi2, orig);
   }
 });
-await check("human gate: paid flag, TTY, exact 'yes' (no other way through)", async () => {
-  // The local loopback profile is not paid: the paid flag does not apply, the TTY "yes" still does.
-  await refusedWith("confirmation-declined", (h) => runBuild(args(), env({ allowPaid: false }), h.deps), harness({}, "no"));
-  await refusedWith("confirmation-needs-tty", (h) => runBuild(args(), env(), h.deps), harness({ isTTY: false }));
-  const h = harness({}, "y");
-  await refusedWith("confirmation-declined", (x) => runBuild(args(), env(), x.deps), h);
-  strictEqual(h.summaries.length, 1, "the summary was shown once");
-  const s = h.summaries[0].join("\n");
-  ok(s.includes(String(plan.budget.sendRows)) && s.includes(planSha) && s.includes("never sent"));
-  ok(s.includes("LOCAL") && s.includes("no paid API") && s.includes("ollama-bge-m3-1024") && s.includes("window"), "gate wording names the local profile and the window");
-  ok(!s.includes(MARK) && !s.includes("합성 문단"), "summary carries no text");
-  await refusedWith("confirmation-declined", (x) => runBuild(args(), env(), x.deps), harness({}, "YES"));
+await check("managed corpus refuses the old entry without FD 8 before provider or target", async () => {
+  const root = process.env.ANDENKEN_SESSION_CORPUS!;
+  const marker = path.join(root, ".git");
+  fs.mkdirSync(marker);
+  const lock = path.join(marker, "corpus-custody.lock");
+  const fd = fs.openSync(lock, "w");
+  const saved = process.env.ANDENKEN_CORPUS_CUSTODY_FD;
+  try {
+    delete process.env.ANDENKEN_CORPUS_CUSTODY_FD;
+    const h = harness();
+    await rejects(runBuild(args(), env(), h.deps), { code: "custody-absent" });
+    process.env.ANDENKEN_CORPUS_CUSTODY_FD = "99";
+    await rejects(runBuild(args(), env(), h.deps), { code: "custody-fd-lost" });
+    strictEqual(h.created(), 0);
+    ok(!fs.existsSync(plan.target));
+    strictEqual(spawnSync("flock", ["-n", "3"], { stdio: ["ignore", "ignore", "ignore", fd] }).status, 0);
+    process.env.ANDENKEN_CORPUS_CUSTODY_FD = String(fd);
+    const t = path.join(candidatesRoot, "20991231-managed-noninteractive");
+    const p = mutatedPlan((doc) => { doc.target = t; });
+    const r = await runBuild(args({ plan: p.p, sha: p.s, target: t }), env(), h.deps);
+    strictEqual(r.status, "built");
+    strictEqual(h.created(), 1);
+  } finally {
+    if (saved === undefined) delete process.env.ANDENKEN_CORPUS_CUSTODY_FD;
+    else process.env.ANDENKEN_CORPUS_CUSTODY_FD = saved;
+    fs.closeSync(fd);
+    fs.unlinkSync(lock);
+    fs.rmdirSync(marker);
+  }
 });
 await check("durable: S0 hold in the plan is refused before any call", async () => {
   const d = mutatedPlan((doc) => ((doc.durable as { safety: { held: { chunks: number } } }).safety.held.chunks = 1));
@@ -489,10 +499,7 @@ async function partialRun(name: string, deps: Partial<BuildDeps>, mutateAfterCon
   const p = mutatedPlan((d) => (d.target = t));
   const h = harness({
     ...deps,
-    confirm: async (s) => {
-      mutateAfterConfirm?.();
-      return "yes";
-    },
+    afterPreflight: mutateAfterConfirm,
   });
   providerSetup?.(h.provider);
   const r = await runBuild(args({ plan: p.p, sha: p.s, target: t }), env(), h.deps);
@@ -552,7 +559,7 @@ await check("SIGTERM mid-build (subprocess): receipt partial/interrupted, candid
       const { runBuild } = await import("./scripts/candidate-build.ts");
       const deps = {
         repo: process.cwd(), cpuList: () => [0,1,2,3,4,5,6,7], availBytes: () => 100 * 1024 ** 3,
-        syncLockHeld: () => true, isTTY: true, confirm: async () => "yes",
+        syncLockHeld: () => true,
         fetch: async () => new Response(JSON.stringify({ models: [{ name: "bge-m3:latest", digest: process.env.TAGS_DIGEST }] })),
         createProvider: async () => ({ name: "slow", dimensions: 1024, profile: (await import("./embedding-profile.ts")).PROFILES["ollama-bge-m3-1024"], embedDocumentBatch: async (xs) => {
           await new Promise((r) => setTimeout(r, 300)); return xs.map(() => new Array(1024).fill(1)); } }),
@@ -680,14 +687,11 @@ await check("exhausted transient retries → partial with checkpoint; --resume f
     fs.mkdirSync(path.join(first.t, ".sessions-write.lock"));
     return harness();
   })()).finally(() => fs.rmdirSync(path.join(first.t, ".sessions-write.lock")));
-  await refusedResume("confirmation-declined", first.p, first.t, harness({}, "no"));
-  await refusedResume("confirmation-needs-tty", first.p, first.t, harness({ isTTY: false }));
-
   const h = harness(vclock().deps);
   const r = await runBuild(resumeArgs(first.p, first.t), env(), h.deps);
   const rc = JSON.parse(fs.readFileSync(path.join(first.t, "candidate-receipt.json"), "utf8"));
   deepStrictEqual([r.status, r.code, rc.status, rc.attempt, rc.mode], ["built", undefined, "built", 2, "resume"]);
-  ok(h.summaries[0][0].includes("RESUME") && h.summaries[0].some((l) => l.includes(`verified reuse`) && l.includes(`${saved} rows`)));
+  ok(h.logs.some((l) => l.includes("RESUME")) && h.logs.some((l) => l.includes(`verified reuse`) && l.includes(`${saved} rows`)));
   strictEqual(rc.resume.reusedRows, saved);
   strictEqual(h.provider.texts.length, 1 + plan.budget.sendRows - saved, "probe + only the rows not already stored");
   ok(h.provider.texts.every((t2) => scanHighSignal(t2).length === 0) && !h.provider.texts.some((t2) => t2.includes(MARK)));
@@ -1079,7 +1083,7 @@ await check("length plan over the bound (mutated plan): the build refuses before
   fs.writeFileSync(f, JSON.stringify(doc));
   const h = harness();
   await refusedAt(t, "input-too-long-in-plan", { p: f, s: sha(fs.readFileSync(f)) }, {}, h);
-  strictEqual(h.summaries.length, 0, "refused before the human gate");
+  strictEqual(h.logs.length, 0, "refused before starting the local build");
 });
 await check("profile split: a 2100-char message is over the bound without the scope and plans over == 0 under it; plan, build and resume agree", async () => {
   const longFile = path.join(ccDir, "00000000-0000-4000-8000-0000000000ee.jsonl");

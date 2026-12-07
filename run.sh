@@ -375,15 +375,14 @@ Usage: ./run.sh <command> [args]
                               fixtures for session-selection.ts, the detailed
                               extractor and the plan (API 0, temp files only)
   candidate:sessions:build --plan <abs> --plan-sha <hex> --target <abs> [--resume]
-                              PAID. Builds the planned candidate into a FRESH
-                              target only (never production data/manifests/corpus/
-                              backups). Holds data/.sync-sessions.lock (flock -n,
-                              exit 75 when busy) and the candidate writer lock;
-                              pinned by taskset to the first <= 8 allowed CPUs.
-                              API-0 refusals first (plan sha + six source hashes,
-                              authority, target, CPU, Qwen3-8B/4096 config, space,
-                              file set/pins), then ANDENKEN_ALLOW_PAID_FULL_REBUILD=1
-                              and an interactive TTY "yes" (no --yes). Per file:
+                              LOCAL Ollama BGE-M3 / 1024d only. Builds into a
+                              FRESH target (never production data or corpus).
+                              Acquires sync flock, then managed-corpus FD 8 and
+                              source readiness, then the candidate writer lock.
+                              API-0 preflight checks plan SHA, source hashes,
+                              authority, CPU, profile, space and file pins.
+                              Explicit invocation starts the build without a prompt.
+                              Per file:
                               read once, sha/counts == plan, whole-message S0, then
                               embed. Timeout/429/5xx/network: per-request retry with
                               backoff+jitter behind one shared pause (<= 12 tries,
@@ -393,7 +392,7 @@ Usage: ./run.sh <command> [args]
                               --resume continues THAT partial target: API-0
                               reconciliation (manifest == DB ids + text hashes ==
                               extraction; adopt complete orphans, delete incomplete
-                              ones in the candidate only), the same "yes", then
+                              ones in the candidate only), the same preflight, then
                               only the remaining files. Each attempt is archived
                               under <target>/attempts/. Set ANDENKEN_SESSION_TIMEOUT_MS
                               for the per-request timeout. Exit 0 built / 4 partial /
@@ -699,7 +698,7 @@ case "${1:-help}" in
     CANDIDATE_CPUS="$(candidate_cpu_list 8)" || { echo "❌ cannot read this process's CPU affinity" >&2; exit 2; }
     echo "candidate build: taskset -c $CANDIDATE_CPUS (inherited by every child); API concurrency ${INDEX_CONCURRENCY:-2} (max 4)"
     flock -n -E 75 data/.sync-sessions.lock \
-      taskset -c "$CANDIDATE_CPUS" env RAYON_NUM_THREADS=8 pnpm exec tsx scripts/candidate-build.ts "$@"
+      taskset -c "$CANDIDATE_CPUS" env RAYON_NUM_THREADS=8 bash scripts/lib/candidate-custody-exec.sh "$@"
     rc=$?
     [ "$rc" -eq 75 ] && echo "⚠ data/.sync-sessions.lock or the candidate writer lock is busy — refused" >&2
     exit "$rc" ;;

@@ -11,7 +11,7 @@
  * runtime digest is verified (verifyRuntimeIdentity) before the one validated probe.
  * Any send text over the profile's input bound refuses the build before a request.
  *
- * Order — every refusal before the confirmation is API 0 and creates nothing:
+ * Order — every preflight refusal is API 0 and creates no candidate:
  *   1. arguments, index authority, production sync lock held by an ancestor
  *   2. plan file: sha256 == --plan-sha, policy, complete, target, and the six
  *      plan source hashes == the files in this tree (else the plan is void)
@@ -20,8 +20,7 @@
  *   4. CPU affinity ≤ 8, profile config (ANDENKEN_SESSION_PROFILE), plan profile
  *      + fingerprint + window + length plan, space budget
  *   5. JSONL file set == plan selected ∪ excluded set (sizes, boundary); durable pin set
- *   6. an interactive TTY "yes" (and ANDENKEN_ALLOW_PAID_FULL_REBUILD=1 only if the
- *      profile is paid-remote; the local loopback profile is not)
+ *   6. explicit invocation of the pinned local build; no interactive prompt.
  * Then: create target, take the candidate writer lock, provider + runtime digest +
  * one validated 1024d probe, and per file: read once → sha/count == plan → whole-message S0 →
  * embed the send set → append; manifest only after flush. Durable B.1 as-is
@@ -53,7 +52,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as readline from "node:readline";
+import { assertCorpusCustody, CorpusCustodyRefused } from "../corpus-custody.ts";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { extractSessionChunksDetailed, findSessionFiles, withEmbedSplit, type SessionChunk } from "../session-indexer.ts";
@@ -193,9 +192,9 @@ export interface BuildDeps {
   cpuList: () => number[];
   availBytes: (p: string) => number;
   syncLockHeld: (lockPath: string) => boolean;
-  isTTY: boolean;
-  confirm: (summary: string[]) => Promise<string>;
-  /** Called only after the confirmation; never before. */
+  /** Synthetic-suite hook for changes between preflight and build. */
+  afterPreflight?: () => void;
+  /** Called only after preflight; never before. */
   createProvider: () => Promise<CandidateProvider | null>;
   /** fetch used for the runtime-identity (digest) check; the suite injects a fake. */
   fetch?: typeof fetch;
@@ -223,16 +222,6 @@ export function defaultBuildDeps(): BuildDeps {
       return Number(st.bavail) * Number(st.bsize);
     },
     syncLockHeld: (lockPath) => syncLockHeldByAncestor(lockPath),
-    isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
-    confirm: async (summary) => {
-      for (const line of summary) process.stdout.write(`${line}\n`);
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      try {
-        return await new Promise<string>((resolve) => rl.question("Type 'yes' to proceed (anything else aborts): ", resolve));
-      } finally {
-        rl.close();
-      }
-    },
     createProvider: async () => {
       const { createSessionProviderFromEnv } = await import("../embedding-provider.ts");
       return createSessionProviderFromEnv();
@@ -973,6 +962,7 @@ export async function preflight(argv: string[], env: BuildEnv, deps: BuildDeps):
     throw new BuildRefused("corpus-not-canonical-dir");
   }
   if (defaultPlanEnv(process.env).corpus !== corpus) throw new BuildRefused("discovery-corpus-mismatch");
+  assertCorpusCustody("candidate-build");
 
   const t = args.target;
   if (!absNormalized(t)) throw new BuildRefused("target-not-absolute-normalized");
@@ -1066,11 +1056,9 @@ export async function preflight(argv: string[], env: BuildEnv, deps: BuildDeps):
     if (allocatedBytes(t).allocated + leftBytes > SPACE_CAP_BYTES || avail - leftBytes < ROOT_RESERVE_BYTES) throw new BuildRefused("space-insufficient");
   }
 
-  // 6. human gate
-  // A paid-remote profile keeps the explicit paid flag. The local loopback profile spends no money, so the
-  // flag does not apply to it; the interactive TTY "yes" below is required either way.
-  if (CANDIDATE_PROFILE.paidRemote && !env.allowPaid) throw new BuildRefused("paid-gate-closed");
-  if (!deps.isTTY) throw new BuildRefused("confirmation-needs-tty");
+  // 6. Local-only invocation gate
+  // This unattended path is only for the pinned local profile.
+  if (CANDIDATE_PROFILE.paidRemote) throw new BuildRefused("paid-candidate-not-supported");
 
   const policy = deps.retry ?? DEFAULT_RETRY;
   const common = [
@@ -1087,7 +1075,7 @@ export async function preflight(argv: string[], env: BuildEnv, deps: BuildDeps):
   ];
   const summary = resume
     ? [
-        "Proceed with the LOCAL (Ollama BGE-M3, no paid API) control-v1 candidate RESUME?",
+        "Starting LOCAL (Ollama BGE-M3, no paid API) control-v1 candidate RESUME",
         ...common,
         `  target   ${t} (existing partial candidate, attempt ${resume.priorAttempt} → ${resume.priorAttempt + 1}; production data, manifests, corpus and backups untouched)`,
         `  verified reuse ${resume.reuse.size} files / ${resume.reusedRows} rows (manifest == DB ids and text hashes == extraction); adopt ${resume.adopt.size} files / ${resume.adoptedRows} rows (complete in DB, not yet in manifest); discard ${resume.discard.size} files / ${resume.discardRows} rows (incomplete; deleted from the candidate only)`,
@@ -1095,7 +1083,7 @@ export async function preflight(argv: string[], env: BuildEnv, deps: BuildDeps):
         ...tail,
       ]
     : [
-        "Proceed with the LOCAL (Ollama BGE-M3, no paid API) control-v1 candidate build?",
+        "Starting LOCAL (Ollama BGE-M3, no paid API) control-v1 candidate build",
         ...common,
         `  target   ${t} (fresh; production data, manifests, corpus and backups untouched)`,
         `  rows     ${plan.totals.toSend.chunks} JSONL + ${durableRows} durable = ${plan.budget.sendRows}; S0-held JSONL rows ${plan.totals.safetyHeld.chunks} never sent`,
@@ -1180,16 +1168,15 @@ export function runBuild(argv: string[], env: BuildEnv, deps: BuildDeps): Promis
 async function runBuildScoped(argv: string[], env: BuildEnv, deps: BuildDeps): Promise<BuildResult> {
   const preflightStartedAt = deps.now();
   const pf = await preflight(argv, env, deps);
-  const promptedAt = deps.now();
-  const reply = await deps.confirm(pf.summary);
-  if (reply !== "yes") throw new BuildRefused("confirmation-declined");
-  return build(pf, env, deps, { preflightStartedAt, promptedAt, confirmedAt: deps.now() });
+  const readyAt = deps.now();
+  for (const line of pf.summary) deps.log(line);
+  deps.afterPreflight?.();
+  return build(pf, env, deps, { preflightStartedAt, readyAt });
 }
 
 interface Timing {
   preflightStartedAt: Date;
-  promptedAt: Date;
-  confirmedAt: Date;
+  readyAt: Date;
 }
 
 const kst = (ms: number) => new Date(ms).toLocaleTimeString("en-GB", { timeZone: "Asia/Seoul", hour12: false });
@@ -1402,12 +1389,10 @@ async function build(pf: Preflight, env: BuildEnv, deps: BuildDeps, timing: Timi
       finalCheckpoint,
       timing: {
         preflightStartedAt: timing.preflightStartedAt.toISOString(),
-        promptedAt: timing.promptedAt.toISOString(),
-        confirmedAt: timing.confirmedAt.toISOString(),
+        readyAt: timing.readyAt.toISOString(),
         startedAt: started.toISOString(),
         finishedAt: finishedAt.toISOString(),
-        preflightMs: timing.promptedAt.getTime() - timing.preflightStartedAt.getTime(),
-        humanWaitMs: timing.confirmedAt.getTime() - timing.promptedAt.getTime(),
+        preflightMs: timing.readyAt.getTime() - timing.preflightStartedAt.getTime(),
         activeMs: finishedAt.getTime() - started.getTime(),
         wallMs: finishedAt.getTime() - timing.preflightStartedAt.getTime(),
       },
@@ -1685,6 +1670,10 @@ async function main(): Promise<number> {
     const result = await runBuild(process.argv.slice(2), defaultBuildEnv(), defaultBuildDeps());
     return result.status === "built" ? 0 : 4;
   } catch (e) {
+    if (e instanceof CorpusCustodyRefused) {
+      console.error(`REFUSED candidate-build: ${e.code} (no provider call)`);
+      return e.exitCode;
+    }
     if (e instanceof BuildRefused) {
       console.error(`REFUSED candidate-build: ${e.code} (no provider call)`);
       return e.code === "sessions-writer-busy" ? 75 : 2;
