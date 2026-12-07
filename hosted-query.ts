@@ -53,8 +53,11 @@ export function hostedQueryFromEnv(axis: QueryAxis, env = process.env, fetcher =
 				});
 				if (!reply.ok) throw new Error("http");
 				const body = await reply.json();
-				if (body?.model !== profile.model) throw new Error("model");
-				return validateEmbeddingResponse(body, 1, profile.dimensions, profile.model)[0];
+				// OpenRouter echoed this exact vendor spelling for a request to baai/bge-m3.
+				// Do not case-fold arbitrary model IDs or change the request fingerprint.
+				const model = body?.model;
+				if (model !== profile.model && model !== "BAAI/bge-m3") throw new Error("model");
+				return validateEmbeddingResponse(body, 1, profile.dimensions, model)[0];
 			} catch {
 				throw new Error("hosted-query-request-refused");
 			}

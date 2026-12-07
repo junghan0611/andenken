@@ -34,6 +34,15 @@ try {
 	assert.equal(requests, 0);
 	await assert.rejects(adapter.embedQuery(query), /request-refused/);
 	assert.equal(requests, 1);
+	const response = (model: unknown, embedding = v) => hostedQueryFromEnv("SESSION", env, async () =>
+		Response.json({ model, data: [{ index: 0, embedding }] }))!.embedQuery(query);
+	assert.deepEqual(await response("BAAI/bge-m3"), v, "observed OpenRouter model spelling");
+	for (const wrong of [undefined, "", "Baai/bge-m3", "BAAI/BGE-M3", "other/bge-m3", "BAAI/bge-m3-v2"]) {
+		await assert.rejects(response(wrong), /hosted-query-request-refused/);
+	}
+	for (const invalid of [[], [1], Array(1024).fill(0)]) {
+		await assert.rejects(response("BAAI/bge-m3", invalid), /hosted-query-request-refused/);
+	}
 
 	const preload = path.join(root, "network-stub.mjs");
 	fs.writeFileSync(preload, `globalThis.fetch = async (url, opts) => {
