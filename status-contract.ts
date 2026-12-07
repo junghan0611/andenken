@@ -1,4 +1,5 @@
 #!/usr/bin/env tsx
+import { hostedQueryFromEnv, type QueryEncoder } from "./hosted-query.js";
 /**
  * status-contract.ts — `./run.sh status:contract --json`, contract v1.
  *
@@ -237,7 +238,7 @@ function readAttest(dbPath: string): AttestationFacts {
 	return { state: r.state };
 }
 
-function describeProvider(selection: string, p: EmbeddingProvider): SelectedProvider {
+function describeProvider(selection: string, p: QueryEncoder): SelectedProvider {
 	const prof: EmbeddingProfile | null = profileOfProvider(p);
 	if (!prof) return { selection, state: "refused", code: "unprofiled-provider" };
 	return {
@@ -257,7 +258,7 @@ function describeProvider(selection: string, p: EmbeddingProvider): SelectedProv
  * factory that returns null makes search exit 1; here it becomes a named
  * refusal: not configured vs configured-but-refused.
  */
-export function selectQueryProvider(axis: Axis): { provider: EmbeddingProvider | null; facts: SelectedProvider } {
+export function selectQueryProvider(axis: Axis): { provider: QueryEncoder | null; facts: SelectedProvider } {
 	const fromNs = (ns: "SESSION" | "MD", selection: string, build: () => EmbeddingProvider | null) => {
 		let p: EmbeddingProvider | null;
 		try {
@@ -272,6 +273,16 @@ export function selectQueryProvider(axis: Axis): { provider: EmbeddingProvider |
 			? { provider: null, facts: { selection, state: "refused" as const, code: "query-provider-refused" } }
 			: { provider: null, facts: { selection, state: "not-configured" as const, code: "query-provider-not-configured" } };
 	};
+	if (axis !== "openclaw") {
+		const ns = axis === "sessions" ? "SESSION" : "MD";
+		const selection = `ANDENKEN_${ns}_QUERY_*`;
+		try {
+			const hosted = hostedQueryFromEnv(ns);
+			if (hosted) return { provider: hosted, facts: describeProvider(selection, hosted) };
+		} catch {
+			return { provider: null, facts: { selection, state: "refused", code: "hosted-query-config-refused" } };
+		}
+	}
 	if (axis === "sessions") return fromNs("SESSION", "ANDENKEN_SESSION_*", createSessionProviderFromEnv);
 	if (axis === "md") return fromNs("MD", "ANDENKEN_MD_*", createMdProviderFromEnv);
 	let oc: EmbeddingProvider | null;

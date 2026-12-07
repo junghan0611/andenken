@@ -100,7 +100,7 @@ test("P1 the runtime contract is encoded exactly (model, digest, loopback, ctx, 
 	strictEqual(BGE.endpoint, "http://127.0.0.1:11435");
 	deepStrictEqual([BGE.dimensions, BGE.maxInputTokens, BGE.maxBatchSize, BGE.timeoutMs], [1024, 2048, 4, 30_000]);
 	strictEqual(BGE.paidRemote, false);
-	deepStrictEqual(Object.keys(PROFILES).sort(), ["ollama-bge-m3-1024", "openrouter-bge-m3-1024"], "no Qwen / 4096 generation is known");
+	deepStrictEqual(Object.keys(PROFILES).sort(), ["ollama-bge-m3-1024", "openrouter-bge-m3-1024", "openrouter-bge-m3-query-1024"], "the hosted query identity is separate; no Qwen / 4096 profile is known");
 	strictEqual(BGE.provider, "ollama");
 	strictEqual(OR_BGE.provider, "openrouter");
 	strictEqual(getProfile("nope"), null);

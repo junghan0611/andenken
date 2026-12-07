@@ -45,6 +45,7 @@ import { invalidateDurableManifest } from "./durable-index.js";
 import { freshPaidRefusal, indexAuthorityRefusal, readSessionsPolicy, refuseIfPinned } from "./session-policy.js";
 import { recordRecall } from "./recall-log.js";
 import { FtsDiagnosticsCollector, attachFtsReport, ftsRequestReport, type FtsRequestDiagnostic } from "./fts-diagnostics.js";
+import { assertLocalReadStamp, dbOnly, hostedQueryFromEnv, LOCAL_QUERY_PROFILE } from "./hosted-query.js";
 
 // Re-declare minimal SearchResult to avoid jiti-incompatible import() type syntax
 interface SearchResult {
@@ -296,6 +297,10 @@ export default function (pi: ExtensionAPI) {
   // status but does not disable the other. The two tools (session_search,
   // knowledge_search) report their own per-track readiness.
   pi.on("session_start", async (_event, ctx) => {
+    if (dbOnly()) {
+      ctx.ui.setStatus("semantic-memory", "DB-only memory (source excerpts unavailable)");
+      return;
+    }
     let sCount: number | null = null;
     let mCount: number | null = null;
 
@@ -461,7 +466,15 @@ export default function (pi: ExtensionAPI) {
     }),
 
     async execute(_toolCallId, params) {
-      const sessP = ensureSessionsProvider();
+      const recent = params.mode === "recent";
+      const replica = dbOnly();
+      if (replica && params.withExcerpt) throw new Error("db-only-excerpt-unavailable");
+      const hosted = recent ? null : hostedQueryFromEnv("SESSION");
+      const sessP = recent ? undefined : hosted ?? ensureSessionsProvider();
+      const readProfile = recent ? LOCAL_QUERY_PROFILE : profileOfProvider(sessP!);
+      const transient = recent || replica ? new VectorStore(getSessionsDbPath(), readProfile?.dimensions, { readOnly: true, profile: readProfile }) : null;
+      const queryStore = transient ?? getSessionStore();
+      try {
 
       // Lazy init. The absence check is first and separate: "this host has no
       // sessions axis" is a state to report, not an init failure to retry, and
@@ -473,9 +486,11 @@ export default function (pi: ExtensionAPI) {
           `(${JSON.stringify(sessionAbsence)})`,
         );
       }
-      if (!sessionReady) {
+      if (recent) assertLocalReadStamp(getSessionsDbPath());
+      if (transient) await transient.init();
+      else if (!sessionReady) {
         try {
-          await getSessionStore().init();
+          await queryStore.init();
           sessionReady = true;
         } catch (err) {
           throw new Error(`Session memory init failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -488,8 +503,8 @@ export default function (pi: ExtensionAPI) {
       // generation is not the store's must refuse BEFORE embedding, instead of
       // LanceDB silently falling back to FTS-only (store.ts).
       // Empty/fresh DB passes through.
-      const sessDimCheck = await getSessionStore().checkCompatibleDim();
-      const sessGen = sessDimCheck.ok ? await getSessionStore().checkProfile() : null;
+      const sessDimCheck = await queryStore.checkCompatibleDim();
+      const sessGen = sessDimCheck.ok ? await queryStore.checkProfile() : null;
       if (sessGen && !sessGen.ok) throw new Error(`session_search refused: ${sessGen.code}`);
       if (!sessDimCheck.ok) {
         throw new Error(
@@ -534,19 +549,19 @@ export default function (pi: ExtensionAPI) {
         // Stored-signal mode: no embedding call, no BM25, no dictcli expansion.
         // The caller has already supplied ISO/project/role/sessionFile filters;
         // timestamp DESC is the primary retrieval axis.
-        results = sortByTimestampDesc(await getSessionStore().filterSearch(filters));
+        results = sortByTimestampDesc(await queryStore.filterSearch(filters));
       } else {
         // 3층 dictcli expand — 한글 쿼리 확장
-        expanded = dictcliExpand(params.query);
+        expanded = hosted ? [] : dictcliExpand(params.query);
         enrichedQuery = expanded.length > 0
           ? `${params.query} ${expanded.join(" ")}`
           : params.query;
 
         const candidates = Math.min(limit * 4, 200); // openclaw candidateMultiplier
-        const queryVector = await sessP.embedQuery(enrichedQuery);
-        const vectorResults = await getSessionStore().search(queryVector, candidates, 0.1, filters);
+        const queryVector = await sessP!.embedQuery(enrichedQuery);
+        const vectorResults = await queryStore.search(queryVector, candidates, 0.1, filters);
         const bm25Query = expandQueryForBM25(enrichedQuery); // include dictcli expand terms in FTS
-        const ftsResults = await getSessionStore().fullTextSearch(bm25Query, candidates, filters, ftsDiag.observe);
+        const ftsResults = await queryStore.fullTextSearch(bm25Query, candidates, filters, ftsDiag.observe);
 
         // Track 1 — CJK substring fallback for tokens LanceDB FTS drops
         // (1-2 char Hangul like "맘", "갑", "쟈", "맘마"). Augments the FTS
@@ -563,7 +578,7 @@ export default function (pi: ExtensionAPI) {
         if (shortTokens.length > 0) {
           const ftsIds = new Set(ftsResults.map((r) => r.id));
           const subLists = await Promise.all(
-            shortTokens.map((t) => getSessionStore().substringSearch(t, candidates, filters)),
+            shortTokens.map((t) => queryStore.substringSearch(t, candidates, filters)),
           );
           const subFlat: typeof ftsResults = [];
           const subSeen = new Set<string>();
@@ -636,7 +651,7 @@ export default function (pi: ExtensionAPI) {
       const wantsFallback =
         !sourceFilter &&
         !hasUserFilters &&
-        mode !== "recent" &&
+        !replica && !process.env.ANDENKEN_MD_QUERY_PROFILE && mode !== "recent" &&
         (results.length < 3 || topScore < 0.005);
       if (wantsFallback) {
         if (!mdReady) {
@@ -679,7 +694,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       const finalResults = results.slice(0, limit);
-      recordRecall(params.query, "session_search", finalResults, { limit });
+      if (!replica) recordRecall(params.query, "session_search", finalResults, { limit });
 
       // C2.1c — opt-in excerpt attachment for top hits.
       // Pure read-only: no API, no DB write. We tolerate per-file errors
@@ -708,6 +723,7 @@ export default function (pi: ExtensionAPI) {
         fallbackFts: "knowledge fallback",
       });
       return output;
+      } finally { await transient?.close(); }
     },
   });
 
@@ -746,10 +762,15 @@ export default function (pi: ExtensionAPI) {
       // knowledge_search uses the MD provider exclusively. Even if
       // sessionsProvider/sessionsStore are entirely broken, knowledge_search
       // must still work — that is the independent-init invariant.
-      const mdP = ensureMdProvider();
+      const hosted = hostedQueryFromEnv("MD");
+      const mdP = hosted ?? ensureMdProvider();
+      const transient = dbOnly() ? new VectorStore(mdDbPath, mdP.dimensions, { readOnly: true, profile: profileOfProvider(mdP) }) : null;
+      const queryStore = transient ?? getMdStore();
+      try {
 
       // Lazy init — md DB may exist but session_start lost the race with env-loader
-      if (!mdReady) {
+      if (transient) await transient.init();
+      else if (!mdReady) {
         const mdAbsence = describeAxisAbsence(mdDbPath);
         if (mdAbsence) {
           throw new Error(
@@ -758,7 +779,7 @@ export default function (pi: ExtensionAPI) {
           );
         }
         try {
-          await getMdStore().init();
+          await queryStore.init();
           mdReady = true;
         } catch (err) {
           throw new Error(`MD memory init failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -770,8 +791,8 @@ export default function (pi: ExtensionAPI) {
       // VectorStore's existing dim-mismatch warning. checkCompatibleDim
       // returns ok for empty tables (fresh DB), so this guard does not block
       // first-run scenarios.
-      const dimCheck = await getMdStore().checkCompatibleDim();
-      const mdGen = dimCheck.ok ? await getMdStore().checkProfile() : null;
+      const dimCheck = await queryStore.checkCompatibleDim();
+      const mdGen = dimCheck.ok ? await queryStore.checkProfile() : null;
       if (mdGen && !mdGen.ok) throw new Error(`knowledge_search refused: ${mdGen.code}`);
       if (!dimCheck.ok) {
         throw new Error(
@@ -789,14 +810,14 @@ export default function (pi: ExtensionAPI) {
       // `./run.sh accept` measured a function no agent ever called.
       // `expandFn` keeps this surface's 30-minute expansion cache.
       const { results: finalResults, expanded, fts } = await searchMdCore(
-        getMdStore(),
+        queryStore,
         mdP,
         params.query,
         limit,
-        { expandFn: dictcliExpand },
+        { expand: !hosted, expandFn: dictcliExpand },
       );
 
-      recordRecall(params.query, "knowledge_search", finalResults, { limit });
+      if (!dbOnly()) recordRecall(params.query, "knowledge_search", finalResults, { limit });
 
       // The model-visible screen echoes the caller's own query and nothing
       // else. Expansion terms are unbounded (one per matched Korean word, from
@@ -819,6 +840,7 @@ export default function (pi: ExtensionAPI) {
       };
       attachFtsReport(output, ftsRequestReport(fts), { fts: "knowledge" });
       return output;
+      } finally { await transient?.close(); }
     },
   });
 
@@ -850,6 +872,10 @@ export default function (pi: ExtensionAPI) {
           { deliverAs: "followUp" },
         );
       } else if (sub === "reindex") {
+        if (dbOnly()) {
+          ctx.ui.notify("db-only-write-refused", "error");
+          return;
+        }
         const target = parts[1] || "sessions";
         const force = parts.includes("--force");
         let p: EmbeddingProvider;

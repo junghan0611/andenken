@@ -100,6 +100,10 @@ Usage: ./run.sh <command> [args]
   cleanup [target] --dry-run  Dry-run (report only)
   verify [sessions|md|openclaw|all]
                               Post-indexing integrity check (all = sessions+md)
+  verify <sessions|md> --db-only
+                              Read-only replica verification; require the local BGE
+                              stamp, shape and FTS. Does not check original paths
+                              or query runtime; compare transfer hashes separately.
   verify openclaw --require-fts
                               The same check, plus FAIL unless openclaw's BM25 index
                               exists and a native full-text query runs ok (index stats
@@ -222,6 +226,7 @@ Usage: ./run.sh <command> [args]
                               unset = unchanged; unknown value refuses (API 0)
   test:absent                 Fixture tests for the absent-axis invariant — a read never creates (API 0)
   test:contract               Synthetic suite for status:contract (API 0, fetch stubbed, no writes)
+  test:hosted-query           Synthetic CLI/Pi replica checks (API 0, no real hosted request)
   test:parity                 Credential regex parity: python ↔ typescript (API 0)
   test:diagnostics            Type fence (tsconfig.diagnostics.json) + tests for the
                               full-text leg diagnostics (store, md core, CLI/pi report
@@ -475,7 +480,7 @@ case "${1:-help}" in
     esac
     load_env; cd "$SCRIPT_DIR" && run_pinned pnpm exec tsx indexer.ts cleanup "$@" ;;
   verify)
-    # verify openclaw, and any verify with the exact token --require-fts anywhere
+    # verify openclaw, and any verify with --require-fts or --db-only anywhere
     # in its arguments (the target slot included), launch with `node --import tsx`
     # like the openclaw writers; no package manager runs on that path. The
     # arguments reach indexer.ts unchanged and in order, so its validators
@@ -486,7 +491,7 @@ case "${1:-help}" in
     VERIFY_RUNNER=(pnpm exec tsx)
     if [ "${1:-all}" = "openclaw" ]; then VERIFY_RUNNER=(node --import tsx); fi
     for a in "$@"; do
-      if [ "$a" = "--require-fts" ]; then VERIFY_RUNNER=(node --import tsx); fi
+      if [ "$a" = "--require-fts" ] || [ "$a" = "--db-only" ]; then VERIFY_RUNNER=(node --import tsx); fi
     done
     "${VERIFY_RUNNER[@]}" indexer.ts verify "${1:-all}" "${@:2}" ;;
   status)
@@ -550,6 +555,8 @@ case "${1:-help}" in
       && node --import tsx embed-retry.test.ts ;;
   attest:query)
     shift; cd "$SCRIPT_DIR" && pnpm exec tsx scripts/attest-query.ts "$@" ;;
+  test:hosted-query)
+    cd "$SCRIPT_DIR" && node --import tsx hosted-query.test.ts ;;
   test:profile)
     # API 0: no load_env; fetch stubbed, temp HOME/ANDENKEN_DATA, credential env removed.
     cd "$SCRIPT_DIR" && node node_modules/typescript/bin/tsc -p tsconfig.profile.json \

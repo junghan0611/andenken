@@ -11,6 +11,7 @@
  */
 
 import { decideStoreAccess, writerRefusal, embedSplitFor, maxInputCodepoints, profileOfProvider, readStoreStamp, stampPath } from "./embedding-profile.js";
+import { assertLocalReadStamp, LOCAL_QUERY_PROFILE } from "./hosted-query.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1619,8 +1620,8 @@ async function probeRowCount(dbPath: string): Promise<number> {
   }
 }
 
-async function verify(target: string, opts: { requireFts?: boolean } = {}) {
-  const { execSync } = await import("node:child_process");
+async function verify(target: string, opts: { requireFts?: boolean; dbOnly?: boolean } = {}) {
+  const { execFileSync } = await import("node:child_process");
   let allPassed = true;
   // `--require-fts` is the openclaw FTS-required mode (openclaw-fts.ts): the same
   // checks plus a FAIL when the full-text index is not ready. Without it the FTS
@@ -1628,6 +1629,10 @@ async function verify(target: string, opts: { requireFts?: boolean } = {}) {
   // with `degraded=true` stays a valid store.
   if (opts.requireFts && target !== "openclaw") {
     console.error(`verify: --require-fts applies to openclaw only (got "${target}")`);
+    process.exit(2);
+  }
+  if (opts.dbOnly && !["sessions", "md"].includes(target)) {
+    console.error("verify: --db-only requires sessions or md");
     process.exit(2);
   }
   const fail = (msg: string) => { console.log(`  ❌ ${msg}`); allPassed = false; };
@@ -1678,7 +1683,7 @@ async function verify(target: string, opts: { requireFts?: boolean } = {}) {
           : getOpenclawDbPath();
     if (!fs.existsSync(dbPath)) {
       console.log(`${t}: not found`);
-      if (opts.requireFts) { console.log(`  ❌ FTS-required: ${dbPath} does not exist`); allPassed = false; }
+      if (opts.requireFts || opts.dbOnly) fail(`required store absent: ${dbPath}`);
       continue;
     }
 
@@ -1687,7 +1692,7 @@ async function verify(target: string, opts: { requireFts?: boolean } = {}) {
     // openclaw is read through read-only stores end to end: a directory that
     // holds no table is reported absent, never handed a fresh empty one. The
     // other tracks keep their existing open (unchanged here).
-    const readOnly = t === "openclaw";
+    const readOnly = t === "openclaw" || opts.dbOnly === true;
     if (readOnly) {
       const absence = describeAxisAbsence(dbPath);
       if (absence) { fail(`${t}: ${absence.reason}`); continue; }
@@ -1702,7 +1707,7 @@ async function verify(target: string, opts: { requireFts?: boolean } = {}) {
     const actualDim = await probe.getActualVectorDim();
     await probe.close();
 
-    const configuredDim = safeProviderDim(t);
+    const configuredDim = opts.dbOnly ? LOCAL_QUERY_PROFILE.dimensions : safeProviderDim(t);
     const dim = actualDim ?? configuredDim ?? 0;
     const dimNote =
       actualDim !== null && actualDim !== undefined
@@ -1736,6 +1741,9 @@ async function verify(target: string, opts: { requireFts?: boolean } = {}) {
       if (stamp.state === "ok") pass(`Generation stamp: ${stamp.stamp.profileId} (${stamp.stamp.fingerprint.slice(0, 12)}…, ${stamp.stamp.dimensions}d)`);
       else if (stamp.state === "absent") fail(`Generation stamp: none — an unstamped store is an unknown generation`);
       else fail(`Generation stamp unreadable: ${stampPath(dbPath)}`);
+      if (opts.dbOnly) {
+        try { assertLocalReadStamp(dbPath); } catch { fail("DB-only requires a known local generation stamp"); }
+      } else {
       let provider: EmbeddingProvider | null = null;
       try {
         provider = t === "sessions" ? createSessionProviderFromEnv() : createMdProviderFromEnv();
@@ -1749,6 +1757,7 @@ async function verify(target: string, opts: { requireFts?: boolean } = {}) {
         const gen = decideStoreAccess(dbPath, profileOfProvider(provider), rowsForGen, actualDim ?? null);
         if (gen.ok) pass(`Configured generation may use this store (${gen.basis})`);
         else fail(`Configured generation refused: ${gen.code}`);
+      }
       }
     }
 
@@ -1769,7 +1778,9 @@ async function verify(target: string, opts: { requireFts?: boolean } = {}) {
     // 2. Orphan check
     const fileSet = new Set<string>();
     for (const r of allRows) fileSet.add(r.sessionFile as string);
-    if (t === "openclaw") {
+    if (opts.dbOnly) {
+      console.log(`  ℹ ${fileSet.size} source paths not checked (DB-only); excerpts unavailable`);
+    } else if (t === "openclaw") {
       // `sessionFile` here is an OpenClaw-side path on the harvest host, plus
       // paths whose transcripts OpenClaw has already deleted — this track is
       // append-only precisely so those survive. Testing them against the local
@@ -1811,17 +1822,17 @@ async function verify(target: string, opts: { requireFts?: boolean } = {}) {
     // 4. Physical size report (data files, not logical fragments; see table-shape.ts)
     const fragDir = path.join(dbPath, "session_chunks.lance", "data");
     const frags = fs.existsSync(fragDir) ? fs.readdirSync(fragDir).length : 0;
-    const dbSize = execSync(`du -sh ${dbPath}`).toString().split("\t")[0];
+    const dbSize = execFileSync("du", ["-sh", "--", dbPath], { encoding: "utf8" }).split("\t")[0];
     pass(`${frags} data files, ${dbSize}`);
 
     // 4b. openclaw full-text index (openclaw-fts.ts). Reported always; a FAIL only
     // in the FTS-required mode. Health = index present + native query ok; the
     // statistics are a report, and `unindexed` is the tail size, not coverage.
-    if (t === "openclaw") {
+    if (t === "openclaw" || opts.dbOnly) {
       const h = await store.ftsHealth();
       const line = `FTS: ${describeFtsHealth(h)}`;
       if (ftsReady(h)) pass(line);
-      else if (opts.requireFts) fail(`${line} — FTS-required`);
+      else if (opts.requireFts || opts.dbOnly) fail(`${line} — FTS-required`);
       else console.log(`  ⚠ ${line} (not required here; search serves the vector leg with degraded=true)`);
     }
 
@@ -2229,12 +2240,12 @@ if (isDirectInvocation) {
       break;
     case "verify": {
       const rest = args.slice(2);
-      const unknownFlags = rest.filter((a) => a !== "--require-fts");
+      const unknownFlags = rest.filter((a) => a !== "--require-fts" && a !== "--db-only");
       if (unknownFlags.length > 0) {
         console.error(`verify: unknown argument ${unknownFlags.join(" ")}`);
         process.exit(2);
       }
-      await verify(args[1] ?? "all", { requireFts: rest.includes("--require-fts") });
+      await verify(args[1] ?? "all", { requireFts: rest.includes("--require-fts"), dbOnly: rest.includes("--db-only") });
       break;
     }
     case "status":

@@ -20,7 +20,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { execSync } from "node:child_process";
 import { VectorStore, type SearchResult } from "./store.js";
-import type { EmbeddingProvider } from "./embedding-provider.js";
+import type { QueryEncoder } from "./hosted-query.js";
 import { FtsDiagnosticsCollector, type FtsRequestDiagnostic } from "./fts-diagnostics.js";
 import {
   retrieve,
@@ -152,7 +152,7 @@ export interface MdSearchOptions {
  */
 export async function searchMdCore(
   store: VectorStore,
-  provider: EmbeddingProvider,
+  provider: QueryEncoder,
   query: string,
   limit: number,
   options: MdSearchOptions = {},

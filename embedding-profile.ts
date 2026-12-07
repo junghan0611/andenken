@@ -110,6 +110,12 @@ export const PROFILES: Readonly<Record<string, EmbeddingProfile>> = Object.freez
 		tokenOverhead: 3,
 		transport: "ollama-native",
 	},
+	"openrouter-bge-m3-query-1024": {
+		id: "openrouter-bge-m3-query-1024", family: "bge-m3", model: "baai/bge-m3",
+		digest: null, dimensions: 1024, maxInputTokens: 2048, maxBatchSize: 1, timeoutMs: 30_000,
+		queryInstruction: "", documentInstruction: "", endpointClass: "hosted", provider: "openrouter",
+		paidRemote: true, endpoint: "https://openrouter.ai/api/v1/embeddings", tokenOverhead: 3, transport: "openai-v1",
+	},
 	// Documents embedded on another host (Oracle OpenClaw, its producer only).
 	// Same family as the local profile, DIFFERENT generation: Ollama query
 	// vectors are accepted against these only through an explicit, human-made
@@ -160,9 +166,11 @@ export function getProfile(id: string): EmbeddingProfile | null {
  * it decides whether an oversize input could have been silently truncated.
  * Batch, timeout and price do not.
  */
+export const HOSTED_QUERY_PROFILE_ID = "openrouter-bge-m3-query-1024";
+
 export function profileFingerprint(p: EmbeddingProfile): string {
 	const canonical = JSON.stringify([
-		"andenken-embedding-profile-v3",
+		p.id === HOSTED_QUERY_PROFILE_ID ? "andenken-hosted-query-v1" : "andenken-embedding-profile-v3",
 		p.transport,
 		p.provider,
 		p.endpointClass,
@@ -588,6 +596,7 @@ function writeJsonAtomic(file: string, value: unknown): void {
  * already exist (a writer created it).
  */
 export function writeStoreStamp(dbPath: string, p: EmbeddingProfile, rowsBefore: number, producer?: StampProducer): StoreStamp {
+	if (p.id === HOSTED_QUERY_PROFILE_ID) throw new StoreProfileRefused("query-profile-write-refused");
 	const cur = readStoreStamp(dbPath);
 	if (cur.state === "invalid") throw new StoreProfileRefused("store-stamp-invalid");
 	if (cur.state === "ok") {
@@ -706,6 +715,9 @@ export function writeAttestation(
 ): QueryAttestation {
 	const st = readStoreStamp(dbPath);
 	if (st.state !== "ok") throw new StoreProfileRefused(st.state === "absent" ? "store-unstamped" : "store-stamp-invalid");
+	if (query.id === HOSTED_QUERY_PROFILE_ID && st.stamp.fingerprint !== profileFingerprint(PROFILES["ollama-bge-m3-1024"])) {
+		throw new StoreProfileRefused("query-profile-local-store-required");
+	}
 	if (st.stamp.dimensions !== query.dimensions) throw new StoreProfileRefused("store-dimension-mismatch");
 	const qf = profileFingerprint(query);
 	if (qf === st.stamp.fingerprint) throw new StoreProfileRefused("attestation-not-needed-same-generation");
@@ -759,7 +771,11 @@ export function decideStoreAccess(
 	access: "write" | "query" = "write",
 ): StoreProfileDecision {
 	if (!p) return { ok: false, code: "unprofiled-provider" };
+	if (p.id === HOSTED_QUERY_PROFILE_ID && access === "write") return { ok: false, code: "query-profile-write-refused" };
 	const s = readStoreStamp(dbPath);
+	if (p.id === HOSTED_QUERY_PROFILE_ID && (s.state !== "ok" || s.stamp.fingerprint !== profileFingerprint(PROFILES["ollama-bge-m3-1024"]))) {
+		return { ok: false, code: "query-profile-local-store-required" };
+	}
 	if (s.state === "invalid") return { ok: false, code: "store-stamp-invalid" };
 	if (storedDim !== null && storedDim !== p.dimensions) return { ok: false, code: "store-dimension-mismatch" };
 	if (s.state === "ok") {
@@ -877,5 +893,6 @@ export function embedSplitFor(p: EmbeddingProfile | null | undefined): EmbedSpli
  * built from a known profile writes. Nothing is inferred from a model string.
  */
 export function writerRefusal(provider: { readonly profile?: EmbeddingProfile }): string | null {
+	if (provider.profile?.id === HOSTED_QUERY_PROFILE_ID) return "query-profile-write-refused";
 	return provider.profile ? null : "unprofiled-writer: set ANDENKEN_<NS>_PROFILE to a known generation";
 }

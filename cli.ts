@@ -43,6 +43,7 @@ import { SessionsLockRefused, withSessionsLock } from "./sessions-lock.js";
 import { assertCorpusCustody, CorpusCustodyRefused } from "./corpus-custody.js";
 import { invalidateDurableManifest } from "./durable-index.js";
 import { FtsDiagnosticsCollector, ftsRequestReport } from "./fts-diagnostics.js";
+import { assertLocalReadStamp, dbOnly, hostedQueryFromEnv, LOCAL_QUERY_PROFILE, type QueryEncoder } from "./hosted-query.js";
 
 // --- Config ---
 
@@ -122,14 +123,15 @@ const mdDbPath = getMdDbPath();
 async function openAxisForRead(
   dbPath: string,
   dim: number,
-  provider?: EmbeddingProvider,
+  provider?: QueryEncoder,
+  offline = false,
 ): Promise<VectorStore> {
   // With a provider, the store is opened for THAT generation: the stamp (or the
   // legacy-unstamped rule) must agree before any query is embedded — equal
   // dimension alone does not make two models' vectors comparable.
   const store = new VectorStore(dbPath, dim, {
     readOnly: true,
-    ...(provider ? { profile: profileOfProvider(provider) } : {}),
+    ...(offline ? { profile: LOCAL_QUERY_PROFILE } : provider ? { profile: profileOfProvider(provider) } : {}),
   });
   try {
     await store.init();
@@ -140,7 +142,8 @@ async function openAxisForRead(
     }
     throw err;
   }
-  if (provider) {
+  if (provider || offline) {
+    if (offline) assertLocalReadStamp(dbPath);
     const gen = await store.checkProfile();
     if (!gen.ok) {
       console.error(JSON.stringify({ error: `search refused: ${gen.code}`, db: dbPath, code: gen.code }));
@@ -171,8 +174,11 @@ async function searchSessions(
   opts: SessionSearchOpts = {},
 ): Promise<void> {
   const source = normalizeSourceFilter(opts.source);
-  const provider = getSessionsProvider();
-  const dim = provider.dimensions;
+  const recent = opts.mode === "recent";
+  const hosted = recent ? null : hostedQueryFromEnv("SESSION");
+  const provider = recent ? undefined : hosted ?? getSessionsProvider();
+  const dim = provider?.dimensions ?? LOCAL_QUERY_PROFILE.dimensions;
+  if (dbOnly() && opts.withExcerpt) throw new Error("db-only-excerpt-unavailable");
 
   // Phase 1 — assemble filter object from CLI opts. When every filter is
   // absent and mode is undefined, behavior is identical to pre-Phase-1
@@ -189,7 +195,7 @@ async function searchSessions(
   const hasUserFilters =
     !!(opts.dateFrom || opts.dateTo || opts.project || (opts.role && opts.role.length > 0) || opts.sessionFile || opts.sessionFileContains);
 
-  const store = await openAxisForRead(sessionDbPath, dim, provider);
+  const store = await openAxisForRead(sessionDbPath, dim, provider, recent);
 
   // PR-D: dim safety MUST run before any embedQuery() call.
   //
@@ -225,12 +231,12 @@ async function searchSessions(
     // timestamp DESC is the primary retrieval axis.
     results = sortByTimestampDesc(await store.filterSearch(filters));
   } else {
-    expanded = dictcliExpand(query);
+    expanded = hosted ? [] : dictcliExpand(query);
     enrichedQuery =
       expanded.length > 0 ? `${query} ${expanded.join(" ")}` : query;
 
     const candidates = Math.min(limit * 4, 200); // openclaw candidateMultiplier pattern
-    const queryVector = await provider.embedQuery(enrichedQuery);
+    const queryVector = await provider!.embedQuery(enrichedQuery);
     bm25Query = expandQueryForBM25(enrichedQuery); // include dictcli expand terms in FTS
     const vectorResults = await store.search(queryVector, candidates, 0.1, filters);
     const ftsResults = await store.fullTextSearch(bm25Query, candidates, filters, ftsDiag.observe);
@@ -330,6 +336,7 @@ async function searchSessions(
   let fallbackFtsDiag: FtsDiagnosticsCollector | undefined;
   const topScore = results[0]?.score ?? 0;
   const wantsFallback =
+    !dbOnly() && !process.env.ANDENKEN_MD_QUERY_PROFILE &&
     !source &&
     !hasUserFilters &&
     mode !== "recent" &&
@@ -380,7 +387,7 @@ async function searchSessions(
   }
 
   const finalResults = results.slice(0, limit);
-  recordRecall(query, "search-sessions", finalResults, { limit });
+  if (!dbOnly()) recordRecall(query, "search-sessions", finalResults, { limit });
 
   // C2.1c — opt-in excerpt attachment for top hits.
   let excerpts: Map<string, HitExcerpt | HitUnsupported> | undefined;
@@ -413,7 +420,8 @@ async function searchMd(query: string, limit: number, full: boolean = false): Pr
   // The md-specific "not indexed" exit 1 that used to sit here is gone: absence
   // is one contract for every axis now (openAxisForRead → state:"absent", exit 4),
   // and md was the only axis that had ever been given a gate at all.
-  const provider = getMdProvider();
+  const hosted = hostedQueryFromEnv("MD");
+  const provider = hosted ?? getMdProvider();
   const dim = provider.dimensions;
 
   const store = await openAxisForRead(mdDbPath, dim, provider);
@@ -437,9 +445,10 @@ async function searchMd(query: string, limit: number, full: boolean = false): Pr
     provider,
     query,
     limit,
+    { expand: !hosted },
   );
 
-  recordRecall(query, "search-md", finalResults, { limit });
+  if (!dbOnly()) recordRecall(query, "search-md", finalResults, { limit });
   const groups = groupMdResultsByDocument(finalResults);
   console.log(
     JSON.stringify({
@@ -513,6 +522,7 @@ async function status(): Promise<void> {
 }
 
 async function reindex(force: boolean): Promise<void> {
+  if (dbOnly()) throw new Error("db-only-write-refused");
   // Legacy-only writer: a pinned (control-v1) data dir is refused before any
   // provider, lock or store work — the manifest-driven `./run.sh sync:sessions`
   // is its writer. A malformed pin refuses here too.

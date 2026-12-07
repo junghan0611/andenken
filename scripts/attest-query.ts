@@ -15,7 +15,7 @@
 
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { getProfile, profileFingerprint, readStoreStamp, writeAttestation } from "../embedding-profile.ts";
+import { getProfile, HOSTED_QUERY_PROFILE_ID, profileFingerprint, readStoreStamp, writeAttestation } from "../embedding-profile.ts";
 import { getDataDir } from "../store.ts";
 
 function arg(name: string, all = false): string[] {
@@ -37,6 +37,7 @@ const fail = (msg: string, rc = 2): never => {
 if (!["sessions", "md", "openclaw"].includes(db ?? "")) fail("--db must be sessions, md or openclaw");
 const query = qid ? getProfile(qid) : null;
 if (!query) fail(`--query-profile must name a known profile`);
+if (qid === HOSTED_QUERY_PROFILE_ID && db === "openclaw") fail("hosted query profile is not available for OpenClaw");
 if (evidence.length === 0) fail("at least one --evidence <ref> is required (parity receipt, acceptance receipt)");
 if (!by) fail("--by <name> is required");
 
