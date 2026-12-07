@@ -5,6 +5,14 @@ andenken CalVer 스냅샷. 형식 `vYYYY.M.D[-suffix]`. 과거에 *닫힌* 작�
 
 ## Unreleased
 
+## v2026.12.7 — Local session builds and DB-only readers
+
+- Local BGE-M3 session candidates run from explicit invocation without a second prompt. The wrapper takes the sync lock before managed-corpus FD 8 custody and readiness; the builder refuses missing custody. Pinned plans, fresh targets, source validation and local runtime identity still gate the build. This does not enable paid or in-place rebuilds, publication, or cleanup.
+- Added a versioned read-only `status:contract --json` for sessions, garden and OpenClaw. It separates store health, query eligibility, configured and observed identity, and coverage. Missing proof is reported as unknown, not inferred from row counts or source timestamps.
+- Preserved synthetic selection and chunk tests, a disposable BGE fixture builder, and a frozen fusion comparison. The session ranking experiment was not adopted; its held-out consumer set did not exercise the mechanism.
+- Added DB-only sessions and garden verification, provider-free session `recent`, and a separate opt-in OpenRouter BGE-M3 query-only profile for CLI and Pi readers. It requires an exact approved public query and an attestation bound to the local store and hosted query fingerprints. It has no writer, OpenClaw route, or automatic hosted fallback. DB-only checks do not certify original paths, hosted runtime, or search quality. See [the replica contract](probes/hosted-query/README.md).
+- This is source publication, not Oracle adoption. Hosted network behavior and semantic compatibility are not certified by local mocked tests; a separately scoped public-query smoke and explicit consumer approval remain necessary.
+
 ## v2026.11.26 — BGE-M3 generations and guarded OpenClaw harvest
 
 This source release does not deploy indexes or switch consumers. Isolated acceptance reported 63,092 session rows, 15,289 garden rows and 10,612 OpenClaw rows. Six known-item session/garden CLI probes passed; four early topical session probes missed. OpenClaw harvest and FTS were verified, but cross-generation semantic retrieval was not accepted or attested. Keep the previous code, configuration and stores together for recovery.
