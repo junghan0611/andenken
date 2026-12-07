@@ -1079,9 +1079,9 @@ esac
 		const comp = runsh.slice(runsh.indexOf("  compact)"), runsh.indexOf("  cleanup)"));
 		ok("run.sh compact openclaw: lock before the node --import tsx launch", comp.indexOf("openclaw_lock_acquire") >= 0 && comp.indexOf("openclaw_lock_acquire") < comp.indexOf("node --import tsx indexer.ts compact openclaw"));
 		const ver = runsh.slice(runsh.indexOf("  verify)"), runsh.indexOf("  status)"));
-		ok("run.sh verify: node only for target openclaw or an exact --require-fts token anywhere in its arguments; argv passed through unchanged; other targets keep pnpm exec tsx",
+		ok("run.sh verify: node only for OpenClaw or an exact --require-fts/--db-only token; argv passed through unchanged; other targets keep pnpm exec tsx",
 			ver.includes("VERIFY_RUNNER=(pnpm exec tsx)") && ver.includes('if [ "${1:-all}" = "openclaw" ]; then VERIFY_RUNNER=(node --import tsx); fi')
-			&& ver.includes('for a in "$@"; do') && ver.includes('if [ "$a" = "--require-fts" ]; then VERIFY_RUNNER=(node --import tsx); fi')
+			&& ver.includes('for a in "$@"; do') && ver.includes('if [ "$a" = "--require-fts" ] || [ "$a" = "--db-only" ]; then VERIFY_RUNNER=(node --import tsx); fi')
 			&& ver.includes('"${VERIFY_RUNNER[@]}" indexer.ts verify "${1:-all}" "${@:2}" ;;'), ver);
 		const ftsCase = runsh.slice(runsh.indexOf("  fts:openclaw)"), runsh.indexOf("  search:openclaw)"));
 		ok("run.sh fts:openclaw --check/--protocol launch with node --import tsx, outside the lock", ftsCase.includes('*" --check "*|*" --protocol "*) node --import tsx openclaw-fts.ts "$@" ;;') && !ftsCase.includes("pnpm"), ftsCase);
